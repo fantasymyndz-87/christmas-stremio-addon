@@ -558,7 +558,7 @@ const showNames = holidayShows.map(s => s.show).sort((a, b) => a.localeCompare(b
 
 const builder = new addonBuilder({
   id: 'org.christmas.catalog',
-  version: '2.16.0',
+  version: '2.17.0',
   name: 'Christmas Movies & Specials',
   description: 'Christmas Movies, Classic Specials, and Holiday Episodes',
   logo: 'https://christmas-addon.pplx.app/santa-hat.png',
@@ -633,7 +633,8 @@ builder.defineCatalogHandler(async ({ type, id, extra = {} }) => {
           type: 'series',
           name: e.name,
           poster: e.poster,
-          releaseInfo: String(e.year)
+          releaseInfo: String(e.year),
+          behaviorHints: { defaultVideoId: e.videoId }
         }))
     };
   }
@@ -802,6 +803,7 @@ builder.defineMetaHandler(async ({ type, id }) => {
         releaseInfo: String(e.year),
         genres: ['Holiday', 'TV Episode'],
         description: e.overview || `${e.name} (${e.year})`,
+        behaviorHints: { defaultVideoId: e.videoId },
         videos: [{
           id: e.videoId,
           title: e.name,
