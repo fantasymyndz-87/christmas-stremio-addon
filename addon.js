@@ -293,6 +293,24 @@ const holidayShows = [
   }
 ];
 
+function formatShowEpisodes(group) {
+  return group.episodes
+    .slice()
+    .sort((a, b) => a.year - b.year)
+    .map(e => ({
+      id: e.id,
+      name: `${group.show} - ${e.name}`,
+      year: e.year,
+      isEpisode: true
+    }));
+}
+
+// Flat list: shows alphabetized, episodes within each show sorted by year
+const holidayEpisodes = holidayShows
+  .slice()
+  .sort((a, b) => a.show.localeCompare(b.show))
+  .flatMap(formatShowEpisodes);
+
 // ====================== CHRISTMAS MOVIES ======================
 const christmasMovies = [
   { id: 'tt0026972', name: 'Scrooge (1935)', year: 1935 },
@@ -536,10 +554,11 @@ for (const item of [
 }
 
 const searchExtra = [{ name: 'search', isRequired: false }];
+const showNames = holidayShows.map(s => s.show).sort((a, b) => a.localeCompare(b));
 
 const builder = new addonBuilder({
   id: 'org.christmas.catalog',
-  version: '2.15.0',
+  version: '2.16.0',
   name: 'Christmas Movies & Specials',
   description: 'Christmas Movies, Classic Specials, and Holiday Episodes',
   logo: 'https://christmas-addon.pplx.app/santa-hat.png',
@@ -572,7 +591,10 @@ const builder = new addonBuilder({
       type: 'series',
       id: 'holiday-episodes',
       name: 'Holiday Episodes',
-      extra: [{ name: 'search', isRequired: false }]
+      extra: [
+        { name: 'genre', isRequired: false, options: showNames },
+        { name: 'search', isRequired: false }
+      ]
     }
   ]
 });
@@ -597,13 +619,50 @@ function toMetas(list, extra = {}) {
     }));
 }
 
+// Catalog Handler
+builder.defineCatalogHandler(async ({ type, id, extra = {} }) => {
+  if (type === 'series' && id === 'holiday-episodes') {
+    const query = extra.search ? extra.search.trim().toLowerCase() : '';
+    let eps = await getAllEpisodes();
+    if (extra.genre) eps = eps.filter(e => e.show === extra.genre);
+    return {
+      metas: eps
+        .filter(e => !query || e.name.toLowerCase().includes(query))
+        .map(e => ({
+          id: e.id,
+          type: 'series',
+          name: e.name,
+          poster: e.poster,
+          releaseInfo: String(e.year)
+        }))
+    };
+  }
+
+  if (type !== 'movie') {
+    return Promise.resolve({ metas: [] });
+  }
+
+  switch (id) {
+    case 'christmas-movies':
+      return Promise.resolve({ metas: toMetas(christmasMovies, extra) });
+
+    case 'christmas-specials':
+      return Promise.resolve({ metas: toMetas(christmasSpecials, extra) });
+
+    case 'rankin-bass':
+      return Promise.resolve({ metas: toMetas(rankinBassSpecials, extra) });
+
+    default:
+      return Promise.resolve({ metas: [] });
+  }
+});
+
 // ====================== CINEMETA ENRICHMENT ======================
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 const metaCache = new Map();
 const META_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-// ====================== SERIES RESOLVER ======================
-// Add IMDb IDs here to skip the search for ambiguous shows (please verify these).
+// ====================== EPISODE RESOLVER ======================
 const SHOW_IMDB_OVERRIDES = {
   'The Office': 'tt0386676',
   'The Office (UK)': 'tt0290978',
@@ -611,6 +670,7 @@ const SHOW_IMDB_OVERRIDES = {
   "It's Always Sunny in Philadelphia": 'tt0472954',
   "Bob's Burgers": 'tt1561755'
 };
+const EP_PREFIX = 'xmasep:';
 
 const norm = s =>
   String(s || '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
@@ -653,7 +713,7 @@ async function resolveShow(group) {
   const { meta } = await getJson(`${CINEMETA_BASE}/meta/series/${imdbId}.json`);
   const videos = (meta && meta.videos) || [];
   const used = new Set();
-  const matched = [];
+  const out = [];
 
   for (const ep of group.episodes) {
     const v = pickVideo(videos, ep, used);
@@ -662,11 +722,23 @@ async function resolveShow(group) {
       continue;
     }
     used.add(v.id);
-    matched.push({ ...v, title: v.name || v.title || ep.name });
+    out.push({
+      id: EP_PREFIX + v.id,
+      videoId: v.id,
+      show: group.show,
+      showImdb: imdbId,
+      name: `${group.show} - ${ep.name}`,
+      year: ep.year,
+      season: v.season,
+      episode: v.episode,
+      released: v.released,
+      overview: v.overview || v.description,
+      thumbnail: v.thumbnail,
+      poster: (meta && meta.poster) || `https://images.metahub.space/poster/medium/${imdbId}/img`,
+      background: meta && meta.background
+    });
   }
-
-  matched.sort((a, b) => a.season - b.season || a.episode - b.episode);
-  return { imdbId, group, cinemeta: meta, videos: matched };
+  return out;
 }
 
 const showPromises = new Map();
@@ -674,55 +746,21 @@ function getResolvedShow(group) {
   if (!showPromises.has(group.show)) {
     const p = resolveShow(group).catch(err => {
       console.warn(`Resolve failed for ${group.show}:`, err.message);
-      showPromises.delete(group.show); // retry on next request
-      return null;
+      showPromises.delete(group.show);
+      return [];
     });
     showPromises.set(group.show, p);
   }
   return showPromises.get(group.show);
 }
 
-async function getAllResolvedShows() {
-  const all = await Promise.all(holidayShows.map(getResolvedShow));
-  return all.filter(r => r && r.videos.length);
+async function getAllEpisodes() {
+  const groups = holidayShows.slice().sort((a, b) => a.show.localeCompare(b.show));
+  const lists = await Promise.all(groups.map(getResolvedShow));
+  return lists.map(l => l.slice().sort((a, b) => a.year - b.year)).flat();
 }
 
-// Warm the cache at startup
-getAllResolvedShows().then(r =>
-  console.log(`Resolved ${r.length}/${holidayShows.length} shows`)
-);
-
-// Catalog Handler
-builder.defineCatalogHandler(async ({ type, id, extra = {} }) => {
-  if (type === 'series' && id === 'holiday-episodes') {
-    const query = extra.search ? extra.search.trim().toLowerCase() : '';
-    const shows = await getAllResolvedShows();
-    const metas = shows
-      .filter(r => !query || r.group.show.toLowerCase().includes(query))
-      .sort((a, b) => a.group.show.localeCompare(b.group.show))
-      .map(r => ({
-        id: r.imdbId,
-        type: 'series',
-        name: r.group.show,
-        poster: r.cinemeta.poster || `https://images.metahub.space/poster/medium/${r.imdbId}/img`,
-        releaseInfo: r.cinemeta.releaseInfo || ''
-      }));
-    return { metas };
-  }
-
-  if (type !== 'movie') return { metas: [] };
-
-  switch (id) {
-    case 'christmas-movies':
-      return { metas: toMetas(christmasMovies, extra) };
-    case 'christmas-specials':
-      return { metas: toMetas(christmasSpecials, extra) };
-    case 'rankin-bass':
-      return { metas: toMetas(rankinBassSpecials, extra) };
-    default:
-      return { metas: [] };
-  }
-});
+getAllEpisodes().then(e => console.log(`Resolved ${e.length} holiday episodes`));
 
 function buildLocalFallbackMeta(item) {
   const releaseInfo = item.year ? String(item.year) : '';
@@ -750,24 +788,29 @@ async function fetchCinemetaMeta(id) {
 // Meta Handler (Cinemeta plot + genres with local fallback)
 builder.defineMetaHandler(async ({ type, id }) => {
   if (type === 'series') {
-    const shows = await getAllResolvedShows();
-    const r = shows.find(x => x.imdbId === id);
-    if (!r) return { meta: null };
+    if (!id.startsWith(EP_PREFIX)) return { meta: null };
+    const eps = await getAllEpisodes();
+    const e = eps.find(x => x.id === id);
+    if (!e) return { meta: null };
     return {
       meta: {
-        ...r.cinemeta,
-        id: r.imdbId,
+        id: e.id,
         type: 'series',
-        name: r.group.show,
-        videos: r.videos.map(v => ({
-          id: v.id,
-          title: v.title,
-          season: v.season,
-          episode: v.episode,
-          released: v.released,
-          thumbnail: v.thumbnail,
-          overview: v.overview
-        }))
+        name: e.name,
+        poster: e.poster,
+        background: e.background,
+        releaseInfo: String(e.year),
+        genres: ['Holiday', 'TV Episode'],
+        description: e.overview || `${e.name} (${e.year})`,
+        videos: [{
+          id: e.videoId,
+          title: e.name,
+          season: e.season,
+          episode: e.episode,
+          released: e.released || new Date(e.year, 0, 1).toISOString(),
+          thumbnail: e.thumbnail,
+          overview: e.overview
+        }]
       },
       cacheMaxAge: 86400
     };
